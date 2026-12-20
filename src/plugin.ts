@@ -2,6 +2,7 @@ import { MediaModal } from "./media/MediaModal";
 import { SubscriptionModal } from "./media/SubscriptionPanel";
 import type { SourceLink } from "./media/source-reader";
 import { MediaStore } from "./media/media-store";
+import { SourceReadTask } from "./media/source-read-task";
 import { TranscriptionTask } from "./media/transcription-task";
 import {
 	Plugin,
@@ -276,6 +277,7 @@ export default class AgentClientPlugin extends Plugin {
 	private mediaModal?: MediaModal;
 	private subscriptionModal?: SubscriptionModal;
 	private mediaStore!: MediaStore;
+	private readonly sourceReadTask = new SourceReadTask();
 	private readonly transcriptionTask = new TranscriptionTask();
 	/** Counter for generating unique floating chat instance IDs */
 	private floatingChatCounter = 0;
@@ -498,6 +500,7 @@ export default class AgentClientPlugin extends Plugin {
 		// Note: We don't wait for disconnect to complete to avoid blocking quit
 		this.registerEvent(
 			this.app.workspace.on("quit", () => {
+				this.sourceReadTask.cancel();
 				this.transcriptionTask.cancel();
 				// Fire and forget - don't block Obsidian from quitting
 				for (const [viewId, client] of this._acpClients) {
@@ -543,6 +546,7 @@ export default class AgentClientPlugin extends Plugin {
 			},
 			this.mediaStore,
 			this.transcriptionTask,
+			this.sourceReadTask,
 		);
 		this.mediaModal.openSource(source, back);
 	}
@@ -560,7 +564,7 @@ export default class AgentClientPlugin extends Plugin {
 			restorePosition,
 			this.transcriptionTask.current
 				? () =>
-						this.openMediaIntake(undefined, () =>
+						this.mediaModal?.openTranscription(() =>
 							this.openSubscriptions(true),
 						)
 				: undefined,
@@ -568,6 +572,7 @@ export default class AgentClientPlugin extends Plugin {
 	}
 
 	onunload() {
+		this.sourceReadTask.cancel();
 		this.transcriptionTask.cancel();
 		this.mediaModal?.close();
 		this.mediaModal = undefined;

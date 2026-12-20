@@ -4,8 +4,12 @@ import { expect, it, vi } from "vitest";
 import { transcribeWithBailian } from "../src/media/bailian-transcription";
 import { MediaModal } from "../src/media/MediaModal";
 import { MediaStore } from "../src/media/media-store";
+import { SourceReadTask } from "../src/media/source-read-task";
+import { fetchSourceText } from "../src/media/source-fetch";
 import { transcribeSource } from "../src/media/transcription";
 import { TranscriptionTask } from "../src/media/transcription-task";
+
+vi.mock("../src/media/source-fetch", () => ({ fetchSourceText: vi.fn() }));
 
 vi.mock("../src/media/bailian-transcription", () => ({
 	transcribeWithBailian: vi.fn(),
@@ -124,6 +128,7 @@ vi.mock("obsidian", () => {
 			}
 			addButton(
 				callback: (component: {
+					buttonEl: HTMLButtonElement;
 					setButtonText(value: string): unknown;
 					onClick(handler: () => void): unknown;
 					setCta(): unknown;
@@ -133,6 +138,7 @@ vi.mock("obsidian", () => {
 					document.createElement("button"),
 				);
 				callback({
+					buttonEl: button,
 					setButtonText(this: object, value) {
 						button.textContent = value;
 						return this;
@@ -186,6 +192,7 @@ it("waits for confirmation, keeps processing after closing, and reopens the late
 		{ agents: () => [], defaultAgentId: () => "", start: vi.fn() },
 		store,
 		task,
+		new SourceReadTask(),
 		{ ffmpeg: "ffmpeg", whisper: "whisper", model: "model.bin" },
 	);
 	const audio = {
@@ -339,6 +346,7 @@ it("starts the cloud task with the selected Obsidian secret only after clicking 
 		},
 		store,
 		new TranscriptionTask(),
+		new SourceReadTask(),
 		{ ffmpeg: "ffmpeg", whisper: "whisper", model: "model.bin" },
 	);
 	try {
@@ -390,4 +398,176 @@ it("starts the cloud task with the selected Obsidian secret only after clicking 
 	} finally {
 		modal.close();
 	}
+});
+
+function readingWindow() {
+	const store = new MediaStore(
+		{
+			exists: async () => false,
+			read: async () => "",
+			write: async () => {},
+		},
+		"media.json",
+	);
+	const task = new TranscriptionTask();
+	const modal = new MediaModal(
+		new App(),
+		{ agents: () => [], defaultAgentId: () => "", start: vi.fn() },
+		store,
+		task,
+		new SourceReadTask(),
+		{ ffmpeg: "ffmpeg", whisper: "whisper", model: "model.bin" },
+	);
+	const button = (name: string) => {
+		const el = Array.from(modal.contentEl.querySelectorAll("button")).find(
+			(node) => node.textContent === name,
+		);
+		if (!el) throw new Error("Missing button " + name);
+		return el;
+	};
+	const input = () =>
+		modal.contentEl.querySelector<HTMLInputElement>(
+			'input[placeholder="Source URL"]',
+		)!;
+	const preview = () => modal.contentEl.querySelector("textarea")!.value;
+	const status = () =>
+		modal.contentEl.querySelector('[role="status"]')!.textContent;
+	const read = (url: string) => {
+		input().value = url;
+		input().dispatchEvent(new Event("input"));
+		button("Read source").click();
+	};
+	const fetch = vi.mocked(fetchSourceText).mockReset();
+	let finish!: (html: string) => void;
+	fetch.mockImplementationOnce(
+		() =>
+			new Promise((resolve) => {
+				finish = resolve;
+			}),
+	);
+	return {
+		modal,
+		task,
+		button,
+		input,
+		preview,
+		status,
+		read,
+		fetch,
+		finish: (html: string) => finish(html),
+	};
+}
+
+it("reopens a manual read in progress and restores the article completed while hidden", async () => {
+	const { modal, button, input, preview, status, read, fetch, finish } =
+		readingWindow();
+	const url = "https://example.org/article";
+	modal.openSource();
+	read(url);
+	const signal = fetch.mock.calls[0][2]!;
+	const previousPreview = modal.contentEl.querySelector("textarea")!;
+	modal.close();
+	expect(signal.aborted).toBe(false);
+	modal.openSource();
+	expect(input().value).toBe(url);
+	expect(input().disabled).toBe(true);
+	expect(status()).toContain("Reading source page");
+	button("Read source").click();
+	expect(fetch).toHaveBeenCalledOnce();
+	modal.close();
+	finish(
+		"<article><p>The entire article was read in the background.</p></article>",
+	);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	expect(previousPreview.value).toBe("");
+	modal.openSource();
+	expect(input().value).toBe(url);
+	expect(input().disabled).toBe(false);
+	expect(preview()).toContain("The entire article");
+	expect(fetch).toHaveBeenCalledOnce();
+	modal.close();
+});
+
+it("lets Cancel task stop a reopened read and ignores a late response after retry", async () => {
+	const { modal, button, input, preview, status, read, fetch, finish } =
+		readingWindow();
+	const url = "https://example.org/slow";
+	modal.openSource();
+	read(url);
+	modal.close();
+	modal.openSource();
+	expect(fetch.mock.calls[0][2]?.aborted).toBe(false);
+	button("Cancel task").click();
+	expect(fetch.mock.calls[0][2]?.aborted).toBe(true);
+	await vi.waitFor(() => expect(status()).toContain("cancelled"));
+	expect(input().disabled).toBe(false);
+	fetch.mockResolvedValueOnce("<p>New result after the retry</p>");
+	button("Read source").click();
+	await vi.waitFor(() => expect(preview()).toContain("New result"));
+	finish("<p>Stale article</p>");
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	expect(preview()).toContain("New result");
+	expect(fetch).toHaveBeenCalledTimes(2);
+	modal.close();
+});
+
+it("reattaches to a subscription read and keeps the audio action pending while closed", async () => {
+	const { modal, task, button, input, status, fetch, finish } =
+		readingWindow();
+	const link = { url: "https://example.org/episode" };
+	modal.openSource(link, vi.fn());
+	button("← 返回订阅").click();
+	modal.openSource(link, vi.fn());
+	expect(fetch).toHaveBeenCalledOnce();
+	modal.close();
+	finish(
+		'<title>Podcast episode</title><meta property="og:audio" content="/episode.mp3">',
+	);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	modal.openSource();
+	expect(input().value).toBe(link.url);
+	expect(status()).toBe("Podcast episode");
+	expect(task.current).toBeUndefined();
+	expect(button("开始本地转录").hidden).toBe(false);
+	expect(button("云端转录（百炼）").hidden).toBe(false);
+	modal.close();
+});
+
+it("keeps the dedicated transcript view separate from a newer background read", async () => {
+	const { modal, task, read, input, preview, finish, fetch, button } =
+		readingWindow();
+	const audio = {
+		source: "https://example.org/audio",
+		title: "Episode",
+		audioUrl: "https://example.org/audio.mp3",
+	};
+	vi.mocked(transcribeSource).mockResolvedValueOnce({
+		title: audio.title,
+		method: "local-transcription",
+		text: "Earlier transcript",
+	});
+	task.start(
+		{ kind: "source", audio },
+		{ ffmpeg: "ffmpeg", whisper: "whisper", model: "model.bin" },
+	);
+	await vi.waitFor(() => expect(task.current?.phase).toBe("ready"));
+	modal.openSource();
+	read("https://example.org/new");
+	modal.close();
+	modal.openTranscription(vi.fn());
+	expect(preview()).toContain("Earlier transcript");
+	expect(input().value).toBe(audio.source);
+	expect(input().disabled).toBe(true);
+	expect(button("Read source").disabled).toBe(true);
+	button("Cancel task").click();
+	expect(fetch.mock.calls[0][2]?.aborted).toBe(false);
+	finish("<p>Newly loaded article</p>");
+	await vi.waitFor(() => expect(input().disabled).toBe(false));
+	expect(preview()).toContain("Earlier transcript");
+	modal.close();
+	modal.openSource();
+	expect(input().value).toBe("https://example.org/new");
+	expect(preview()).toContain("Newly loaded article");
+	expect(fetch).toHaveBeenCalledOnce();
+	modal.close();
 });

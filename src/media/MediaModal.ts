@@ -1,5 +1,5 @@
 import type { MediaStore } from "./media-store";
-import { fetchSourceText } from "./source-fetch";
+import { SourceReadTask, type SourceReadState } from "./source-read-task";
 import {
 	Modal,
 	normalizePath,
@@ -16,7 +16,7 @@ import {
 	summaryPrompt,
 	type Material,
 } from "./material";
-import { readSource, type SourceAudio, type SourceLink } from "./source-reader";
+import type { SourceAudio, SourceLink } from "./source-reader";
 import {
 	defaultTranscriptionTools,
 	type TranscriptionTools,
@@ -36,9 +36,12 @@ interface SummaryChat {
 }
 
 export class MediaModal extends Modal {
-	private readJob?: AbortController;
 	private view?: AbortController;
-	private pendingSource?: { link?: SourceLink; back?: () => void };
+	private pendingSource?: {
+		link?: SourceLink;
+		back?: () => void;
+		transcription?: boolean;
+	};
 	private unsubscribeTask?: () => void;
 	private followingTask = false;
 	private recorder?: MediaRecorder;
@@ -49,6 +52,7 @@ export class MediaModal extends Modal {
 	private material?: Material;
 	private pendingTranscription?: SourceAudio;
 	private sourceInput!: HTMLInputElement;
+	private readButton!: HTMLButtonElement;
 	private transcribeButton!: HTMLButtonElement;
 	private cloudButton!: HTMLButtonElement;
 	private cloudSecretId = "";
@@ -62,6 +66,7 @@ export class MediaModal extends Modal {
 		private chat: SummaryChat,
 		private store: MediaStore,
 		private transcription: TranscriptionTask,
+		private reading: SourceReadTask,
 		private tools: TranscriptionTools = defaultTranscriptionTools(),
 	) {
 		super(app);
@@ -69,6 +74,11 @@ export class MediaModal extends Modal {
 
 	openSource(link?: SourceLink, back?: () => void): void {
 		this.pendingSource = { link, back };
+		this.open();
+	}
+
+	openTranscription(back: () => void): void {
+		this.pendingSource = { back, transcription: true };
 		this.open();
 	}
 
@@ -82,11 +92,25 @@ export class MediaModal extends Modal {
 		const source = pending?.link;
 		const back = pending?.back;
 		const task = this.transcription.current;
+		const read = this.reading.current;
+		const restoreRead =
+			read &&
+			!pending?.transcription &&
+			(!source ||
+				this.reading.running ||
+				(read.phase === "ready" &&
+					source.url === read.link.url &&
+					source.transcriptUrl === read.link.transcriptUrl &&
+					source.audioUrl === read.link.audioUrl));
+		if (source && this.reading.running && source.url !== read?.link.url) {
+			new Notice("已有链接正在读取。请等待完成或取消后再打开其他链接。");
+		}
+		const link = restoreRead ? read.link : source;
 		this.followingTask = Boolean(
-			task && (!source || source.url === task.source),
+			!restoreRead && task && (!source || source.url === task.source),
 		);
 		this.pendingTranscription = undefined;
-		if (source || this.followingTask) this.material = undefined;
+		this.material = undefined;
 		if (back) {
 			this.contentEl
 				.createEl("button", {
@@ -100,7 +124,7 @@ export class MediaModal extends Modal {
 		}
 		const readLink = () => {
 			const url = this.sourceInput.value.trim();
-			void this.readLink(source?.url === url ? source : { url });
+			this.readLink(link?.url === url ? link : { url });
 		};
 		new Setting(this.contentEl)
 			.setName("Article, podcast or video link")
@@ -108,7 +132,7 @@ export class MediaModal extends Modal {
 				this.sourceInput = text
 					.setPlaceholder("Source URL")
 					.setValue(
-						source?.url ??
+						link?.url ??
 							(this.followingTask ? (task?.source ?? "") : ""),
 					).inputEl;
 				this.sourceInput.addEventListener("input", () => {
@@ -123,9 +147,10 @@ export class MediaModal extends Modal {
 					}
 				});
 			})
-			.addButton((button) =>
-				button.setButtonText("Read source").onClick(readLink),
-			);
+			.addButton((button) => {
+				this.readButton = button.buttonEl;
+				button.setButtonText("Read source").onClick(readLink);
+			});
 		new Setting(this.contentEl)
 			.setName("Whisper model")
 			.setDesc("Path to a multilingual whisper.cpp model file.")
@@ -223,8 +248,8 @@ export class MediaModal extends Modal {
 		controls
 			.createEl("button", { text: "Cancel task" })
 			.addEventListener("click", () => {
-				this.readJob?.abort();
 				if (this.followingTask) this.transcription.cancel();
+				else this.reading.cancel();
 				if (this.recorder || this.microphoneRequest) {
 					this.discardRecording = true;
 					if (this.recorder?.state === "recording")
@@ -264,7 +289,6 @@ export class MediaModal extends Modal {
 			cls: "agent-client-media-preview",
 			attr: { readonly: "", "aria-label": "Source material preview" },
 		});
-		if (this.material) this.preview.value = materialMarkdown(this.material);
 		const agents = this.chat.agents();
 		if (!agents.some((agent) => agent.id === this.agentId))
 			this.agentId = this.chat.defaultAgentId();
@@ -291,7 +315,11 @@ export class MediaModal extends Modal {
 		this.unsubscribeTask = this.transcription.subscribe((state) =>
 			this.renderTask(state),
 		);
-		if (source && !this.followingTask) void this.readLink(source);
+		this.reading.subscribe((state) => this.renderRead(state), view.signal);
+		this.sourceInput.disabled = this.readButton.disabled =
+			this.reading.running;
+		if (restoreRead) this.renderRead(read);
+		else if (source && !this.followingTask) this.readLink(source);
 	}
 
 	onClose(): void {
@@ -300,8 +328,6 @@ export class MediaModal extends Modal {
 		this.discardRecording = true;
 		this.unsubscribeTask?.();
 		this.unsubscribeTask = undefined;
-		this.readJob?.abort();
-		this.readJob = undefined;
 		if (this.recorder?.state === "recording") this.recorder.stop();
 		this.stream?.getTracks().forEach((track) => track.stop());
 		this.contentEl.empty();
@@ -312,7 +338,8 @@ export class MediaModal extends Modal {
 			this.recorder.stop();
 			return;
 		}
-		if (this.readJob || this.recorder || this.microphoneRequest) return;
+		if (this.reading.running || this.recorder || this.microphoneRequest)
+			return;
 		if (this.transcription.current?.phase === "running") {
 			this.report("已有转录正在进行。");
 			return;
@@ -378,7 +405,7 @@ export class MediaModal extends Modal {
 	}
 
 	private startTranscription(input: TranscriptionInput): void {
-		if (this.readJob || this.recorder || this.microphoneRequest) {
+		if (this.reading.running || this.recorder || this.microphoneRequest) {
 			this.report("Finish the current recording or task first.");
 			return;
 		}
@@ -386,54 +413,39 @@ export class MediaModal extends Modal {
 			this.report("已有转录正在进行。");
 			return;
 		}
+		this.reading.clearResult();
 		this.clearSourceResult();
 		this.followingTask = true;
 		this.renderTask(this.transcription.current);
 	}
 
-	private async readLink(link: SourceLink): Promise<void> {
-		if (this.readJob || this.recorder || this.microphoneRequest) {
+	private readLink(link: SourceLink): void {
+		if (this.reading.running) return;
+		if (this.recorder || this.microphoneRequest) {
 			this.report("Finish the current recording or task first.");
 			return;
 		}
 		this.followingTask = false;
 		this.clearSourceResult();
-		const job = new AbortController();
-		const { signal } = job;
-		this.readJob = job;
-		this.sourceInput.disabled = true;
-		try {
-			const result = await readSource(link, {
-				get: (url, headers) => fetchSourceText(url, headers, signal),
-				signal,
-				progress: (status) => {
-					if (!signal.aborted) this.report(status);
-				},
-			});
-			if (signal.aborted) return;
-			if ("audioUrl" in result) {
-				this.pendingTranscription = result;
-				this.report(result.title);
-			} else {
-				this.showMaterial(result);
-				this.report("Ready to preview or save.");
-			}
-		} catch (error) {
-			if (this.readJob !== job) return;
-			this.report(
-				signal.aborted
-					? "Task cancelled."
-					: error instanceof Error
-						? error.message
-						: String(error),
-			);
-		} finally {
-			if (this.readJob === job) {
-				this.readJob = undefined;
-				this.sourceInput.disabled = false;
-				this.renderTask(this.transcription.current);
-			}
+		void this.reading.start(link);
+	}
+
+	private renderRead(state: SourceReadState): void {
+		this.sourceInput.disabled = this.readButton.disabled =
+			state.phase === "running";
+		if (this.followingTask) return;
+		if (state.phase !== "ready") {
+			this.report(state.detail);
+			return;
 		}
+		if ("audioUrl" in state.result) {
+			this.pendingTranscription = state.result;
+			this.report(state.result.title);
+		} else {
+			this.showMaterial(state.result);
+			this.report("Ready to preview or save.");
+		}
+		this.renderTask(this.transcription.current);
 	}
 
 	private clearSourceResult(): void {

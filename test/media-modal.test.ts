@@ -471,7 +471,12 @@ it("reopens a manual read in progress and restores the article completed while h
 	modal.openSource();
 	expect(input().value).toBe(url);
 	expect(input().disabled).toBe(true);
-	expect(status()).toContain("Reading source page");
+	expect(status()).toContain("后台");
+	const bar = modal.contentEl.querySelector("progress")!;
+	expect(bar.max).toBe(3);
+	expect(bar.value).toBe(1);
+	expect(bar.getAttribute("aria-valuetext")).toContain("获取网页");
+	expect(modal.contentEl.textContent).toContain("第 2 / 3 步");
 	button("Read source").click();
 	expect(fetch).toHaveBeenCalledOnce();
 	modal.close();
@@ -484,6 +489,9 @@ it("reopens a manual read in progress and restores the article completed while h
 	expect(input().value).toBe(url);
 	expect(input().disabled).toBe(false);
 	expect(preview()).toContain("The entire article");
+	const complete = modal.contentEl.querySelector("progress")!;
+	expect(complete.value).toBe(complete.max);
+	expect(modal.contentEl.textContent).toContain("读取完成");
 	expect(fetch).toHaveBeenCalledOnce();
 	modal.close();
 });
@@ -569,5 +577,49 @@ it("keeps the dedicated transcript view separate from a newer background read", 
 	expect(input().value).toBe("https://example.org/new");
 	expect(preview()).toContain("Newly loaded article");
 	expect(fetch).toHaveBeenCalledOnce();
+	modal.close();
+});
+
+it("keeps the elapsed time across reopen and stops updating after cancel", () => {
+	vi.useFakeTimers();
+	const { modal, read, button } = readingWindow();
+	try {
+		modal.openSource();
+		read("https://example.org/slow");
+		vi.advanceTimersByTime(2000);
+		expect(modal.contentEl.textContent).toContain("已用 2 秒");
+		modal.close();
+		expect(vi.getTimerCount()).toBe(0);
+		vi.advanceTimersByTime(3000);
+		modal.openSource();
+		expect(modal.contentEl.textContent).toContain("已用 5 秒");
+		button("Cancel task").click();
+		expect(vi.getTimerCount()).toBe(0);
+		expect(
+			modal.contentEl.querySelector("progress")!.closest("[hidden]"),
+		).not.toBeNull();
+	} finally {
+		modal.close();
+		vi.useRealTimers();
+	}
+});
+
+it("restores the failed stage and clears it when the link changes", async () => {
+	const { modal, input, read, status, fetch } = readingWindow();
+	fetch.mockReset().mockRejectedValueOnce(new Error("HTTP 429"));
+	modal.openSource();
+	read("https://example.org/error");
+	await vi.waitFor(() => expect(status()).toContain("HTTP 429"));
+	modal.close();
+	modal.openSource();
+	expect(modal.contentEl.textContent).toContain("获取网页失败");
+	expect(status()).toContain("HTTP 429");
+	input().value = "https://example.org/other";
+	input().dispatchEvent(new Event("input"));
+	expect(
+		modal.contentEl
+			.querySelector(".agent-client-read-progress")
+			?.hasAttribute("hidden"),
+	).toBe(true);
 	modal.close();
 });

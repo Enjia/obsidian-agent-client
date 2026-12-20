@@ -2776,6 +2776,30 @@ If your plugin does not need CSS, delete this file.
 	margin-block: 0.75rem;
 }
 
+.agent-client-read-progress {
+	margin-block: 0.75rem;
+}
+
+.agent-client-read-progress > div {
+	display: flex;
+	justify-content: space-between;
+	align-items: baseline;
+	gap: 0.5rem;
+	font-size: var(--font-ui-small);
+}
+
+.agent-client-read-progress span {
+	color: var(--text-muted);
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+
+.agent-client-read-progress progress {
+	width: 100%;
+	height: 0.5rem;
+	accent-color: var(--interactive-accent);
+}
+
 .agent-client-media-preview {
 	width: 100%;
 	min-height: 12rem;

@@ -1,9 +1,18 @@
 import type { Material } from "./material";
 import { fetchSourceText } from "./source-fetch";
-import { readSource, type SourceAudio, type SourceLink } from "./source-reader";
+import {
+	readSource,
+	type ReadStage,
+	type SourceAudio,
+	type SourceLink,
+} from "./source-reader";
 
-export type SourceReadState = { link: SourceLink } & (
-	| { phase: "running"; detail: string }
+export type SourceReadState = {
+	link: SourceLink;
+	stage: ReadStage;
+	startedAt: number;
+} & (
+	| { phase: "running" }
 	| { phase: "ready"; result: Material | SourceAudio }
 	| { phase: "failed" | "cancelled"; detail: string }
 );
@@ -36,11 +45,14 @@ export class SourceReadTask {
 		if (this.running) return;
 		this.controller = new AbortController();
 		const { signal } = this.controller;
-		const progress = (detail: string) => {
-			if (!signal.aborted)
-				this.publish({ link, phase: "running", detail });
+		const startedAt = Date.now();
+		let stage: ReadStage = "validate";
+		const progress = (next: ReadStage) => {
+			if (signal.aborted) return;
+			stage = next;
+			this.publish({ link, phase: "running", stage, startedAt });
 		};
-		progress("Reading source…");
+		progress(stage);
 		let state: SourceReadState;
 		try {
 			const result = await readSource(link, {
@@ -48,10 +60,12 @@ export class SourceReadTask {
 				signal,
 				progress,
 			});
-			state = { link, phase: "ready", result };
+			state = { link, phase: "ready", stage, startedAt, result };
 		} catch (error) {
 			state = {
 				link,
+				stage,
+				startedAt,
 				phase: "failed",
 				detail: error instanceof Error ? error.message : String(error),
 			};
@@ -67,7 +81,7 @@ export class SourceReadTask {
 		this.controller.abort();
 		this.controller = undefined;
 		this.publish({
-			link: this.state.link,
+			...this.state,
 			phase: "cancelled",
 			detail: "Task cancelled.",
 		});

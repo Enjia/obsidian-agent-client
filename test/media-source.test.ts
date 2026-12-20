@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from "vitest";
-import { readSource } from "../src/media/source-reader";
+import { readSource, type ReadStage } from "../src/media/source-reader";
 import { summaryPrompt } from "../src/media/material";
 
 const signal = new AbortController().signal;
@@ -243,4 +243,38 @@ it("stops after checking video captions when none are available", async () => {
 		signal,
 		expect.any(Number),
 	);
+});
+
+it("reports distinct stages for remote video captions, podcast transcripts and pages", async () => {
+	const progress = vi.fn<(stage: ReadStage) => void>();
+	const get = vi.fn(async () => cues);
+	const run = vi.fn(async () => ({
+		stdout: JSON.stringify({
+			automatic_captions: {
+				en: [{ ext: "vtt", url: "https://example.org/captions" }],
+			},
+		}),
+		stderr: "",
+	}));
+	const options = { progress, signal, get, run };
+	const stages = () => progress.mock.calls.map(([stage]) => stage);
+	await readSource(
+		{ url: "https://www.youtube.com/watch?v=example" },
+		options,
+	);
+	expect(stages()).toEqual([
+		"check-captions",
+		"fetch-captions",
+		"parse-captions",
+	]);
+	progress.mockClear();
+	await readSource(
+		{ url: "https://example.org/podcast", transcriptUrl: "/episode.vtt" },
+		options,
+	);
+	expect(stages()).toEqual(["fetch-transcript", "parse-transcript"]);
+	progress.mockClear();
+	get.mockResolvedValueOnce("<p>Example article body.</p>");
+	await readSource({ url: "https://example.org/article" }, options);
+	expect(stages()).toEqual(["fetch-page", "parse-page"]);
 });

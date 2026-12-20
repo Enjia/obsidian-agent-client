@@ -1,4 +1,5 @@
 import type { MediaStore } from "./media-store";
+import { mountReadProgress } from "./read-progress";
 import { SourceReadTask, type SourceReadState } from "./source-read-task";
 import {
 	Modal,
@@ -53,6 +54,7 @@ export class MediaModal extends Modal {
 	private pendingTranscription?: SourceAudio;
 	private sourceInput!: HTMLInputElement;
 	private readButton!: HTMLButtonElement;
+	private showReadProgress!: ReturnType<typeof mountReadProgress>;
 	private transcribeButton!: HTMLButtonElement;
 	private cloudButton!: HTMLButtonElement;
 	private cloudSecretId = "";
@@ -257,6 +259,7 @@ export class MediaModal extends Modal {
 					this.report("Recording cancelled.");
 				}
 			});
+		this.showReadProgress = mountReadProgress(this.contentEl, view.signal);
 		this.status = this.contentEl.createDiv({ attr: { role: "status" } });
 		this.transcribeButton = this.contentEl.createEl("button", {
 			text: "开始本地转录",
@@ -434,6 +437,11 @@ export class MediaModal extends Modal {
 		this.sourceInput.disabled = this.readButton.disabled =
 			state.phase === "running";
 		if (this.followingTask) return;
+		this.showReadProgress(state);
+		if (state.phase === "running") {
+			this.report("关闭窗口后会在后台继续读取，重新打开即可查看。");
+			return;
+		}
 		if (state.phase !== "ready") {
 			this.report(state.detail);
 			return;
@@ -449,6 +457,7 @@ export class MediaModal extends Modal {
 	}
 
 	private clearSourceResult(): void {
+		this.showReadProgress(undefined);
 		this.pendingTranscription = undefined;
 		this.transcribeButton.hidden = true;
 		this.cloudButton.hidden = true;

@@ -21,10 +21,21 @@ export type FetchSourceText = (
 	headers?: Record<string, string>,
 ) => Promise<string>;
 
+export type ReadStage =
+	| "validate"
+	| "fetch-transcript"
+	| "parse-transcript"
+	| "check-captions"
+	| "fetch-captions"
+	| "parse-captions"
+	| "fetch-page"
+	| "parse-page"
+	| "media-link";
+
 interface MediaTaskOptions {
 	signal: AbortSignal;
 	run?: RunTool;
-	progress?: (status: string) => void;
+	progress?: (stage: ReadStage) => void;
 }
 
 interface ReadOptions extends MediaTaskOptions {
@@ -156,10 +167,11 @@ export async function readSource(
 	const title = link.title || source;
 
 	if (link.transcriptUrl) {
-		progress?.("Fetching published transcript…");
+		progress?.("fetch-transcript");
 		const transcriptUrl = webUrl(link.transcriptUrl, source);
 		const raw = await get(transcriptUrl.href);
 		signal.throwIfAborted();
+		progress?.("parse-transcript");
 		const format =
 			link.transcriptType ||
 			transcriptUrl.pathname.split(".").pop() ||
@@ -174,6 +186,7 @@ export async function readSource(
 	}
 
 	if (link.audioUrl || isMediaFile(url)) {
+		progress?.("media-link");
 		return {
 			audioUrl: webUrl(link.audioUrl || source, source).href,
 			source,
@@ -182,7 +195,7 @@ export async function readSource(
 	}
 
 	if (isVideoLink(url)) {
-		progress?.("Checking available captions…");
+		progress?.("check-captions");
 		const { stdout } = await run(
 			resolveMediaTool("yt-dlp"),
 			[
@@ -213,6 +226,7 @@ export async function readSource(
 		const caption = human ?? captionTrack(automaticTracks, data.language);
 		if (caption) {
 			const { track, language } = caption;
+			if (track.data == null) progress?.("fetch-captions");
 			const raw =
 				track.data ??
 				(await get(
@@ -220,6 +234,7 @@ export async function readSource(
 					data.http_headers,
 				));
 			signal.throwIfAborted();
+			progress?.("parse-captions");
 			const segments = parseCaptionSegments(raw, track.ext ?? "");
 			if (!segments.length)
 				throw new Error(
@@ -241,9 +256,10 @@ export async function readSource(
 		};
 	}
 
-	progress?.("Reading source page…");
+	progress?.("fetch-page");
 	const html = await get(source);
 	signal.throwIfAborted();
+	progress?.("parse-page");
 	const doc = new DOMParser().parseFromString(html, "text/html");
 	const episodeAudio = doc
 		.querySelector(
